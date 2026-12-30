@@ -463,6 +463,7 @@
   }
 
   function showHome(targetId){
+    resetAvailability();
     roomsView.hidden = true;
     homeView.hidden = false;
     requestAnimationFrame(function(){
@@ -489,7 +490,7 @@
   var AVAILABILITY_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRm1pfbG_Ycwk5851Vsa5yMbQfg8mBLBb4eXy5XXb3DtKJ8Zp0HzPMM8OGkMRp_s_90t3FoWHvQvHkD/pub?gid=1918618473&single=true&output=csv';
 
   var BRANCH_CODE = { cn1: 'STAYCATION', cn2: 'CONCEPT' };
-  var availCache = null;
+  // Share concurrent requests, but never reuse a completed calendar response.
   var availFetchPromise = null;
 
   function pad2(n){ return String(n).padStart(2, '0'); }
@@ -522,18 +523,32 @@
     return rows;
   }
 
-  // Accepts "D/M", "D/M/YYYY" or "YYYY-MM-DD"; returns a local-midnight Date.
-  function parseVNDate(str){
+  // Check-in must carry an explicit year. A legacy D/M checkout may use
+  // the known check-in year, including December-to-January rollover.
+  // Never infer a booking's year from the visitor's current date.
+  function parseVNDate(str, checkinDate){
     str = (str || '').trim();
     if (!str) return null;
-    var iso = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-    if (iso) return new Date(+iso[1], +iso[2] - 1, +iso[3]);
-    var dm = str.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/);
-    if (dm) {
-      var year = dm[3] ? (dm[3].length === 2 ? 2000 + (+dm[3]) : +dm[3]) : new Date().getFullYear();
-      return new Date(year, (+dm[2]) - 1, +dm[1]);
+    var year, month, day;
+    var iso = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:$|[ T])/);
+    var dm = str.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?(?:$|[ T])/);
+    if (iso) {
+      year = +iso[1]; month = +iso[2]; day = +iso[3];
+    } else if (dm) {
+      day = +dm[1]; month = +dm[2];
+      if (dm[3]) {
+        year = dm[3].length === 2 ? 2000 + (+dm[3]) : +dm[3];
+      } else if (checkinDate) {
+        year = checkinDate.getFullYear();
+        if (checkinDate.getMonth() === 11 && month === 1) year++;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
     }
-    return null;
+    var date = new Date(year, month - 1, day);
+    return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? date : null;
   }
 
   function parseVNTime(str){
@@ -551,40 +566,43 @@
     return r;
   }
 
+  function parseAvailabilityRows(text){
+    var rows = parseCsv(text);
+    var header = rows.shift();
+    if (!header || (header[1] || '').trim() !== 'NGÀY ĐẶT' || (header[2] || '').trim() !== 'PHÒNG' ||
+        (header[6] || '').trim() !== 'CHI NHÁNH') throw new Error('INVALID_CSV');
+    var bookings = rows.map(function(r){
+      var branch = (r[6] || '').trim().toUpperCase();
+      var room = (r[2] || '').trim();
+      var start = parseVNTime(r[3]), end = parseVNTime(r[4]);
+      if ((branch !== 'STAYCATION' && branch !== 'CONCEPT') || !room || !start || !end) return null;
+      var checkinDate = parseVNDate(r[1]);
+      // Do not show rooms as free or occupied based on an ambiguous year.
+      if (!checkinDate) throw new Error('INVALID_BOOKING_DATE');
+      var checkoutDate = parseVNDate(r[5], checkinDate);
+      var dayOffset = null;
+      if (checkoutDate) {
+        var diff = Math.round((checkoutDate - checkinDate) / 86400000);
+        if (diff >= 0) dayOffset = diff;
+      }
+      return {date: checkinDate, room: room, start: start, end: end, dayOffset: dayOffset, branch: branch};
+    }).filter(Boolean);
+    computeCleaningBuffers(bookings);
+    return bookings;
+  }
+
   function loadAvailability(){
-    if (availCache) return Promise.resolve(availCache);
     if (availFetchPromise) return availFetchPromise;
     if (!AVAILABILITY_CSV_URL) return Promise.reject(new Error('NO_URL'));
-    availFetchPromise = fetch(AVAILABILITY_CSV_URL)
+    availFetchPromise = fetch(AVAILABILITY_CSV_URL, {cache: 'no-store'})
       .then(function(res){ if (!res.ok) throw new Error('FETCH_FAILED'); return res.text(); })
-      .then(function(text){
-        var rows = parseCsv(text);
-        rows.shift(); // header row: Tên chi nhánh, NGÀY ĐẶT, PHÒNG, GIỜ IN, GIỜ OUT, NGÀY OUT, CHI NHÁNH
-        availCache = rows.map(function(r){
-          var checkinDate = parseVNDate(r[1]);
-          var checkoutDate = parseVNDate(r[5]);
-          // NGÀY OUT is the authoritative checkout date — multi-night stays
-          // (e.g. check-in today, check-out 2 days later) need it, since
-          // guessing from GIỜ IN/GIỜ OUT alone can only ever detect a single
-          // midnight crossing, not several. Falls back to that guess only
-          // when NGÀY OUT is missing/unparseable or looks bogus (before
-          // check-in).
-          var dayOffset = null;
-          if (checkinDate && checkoutDate) {
-            var diff = Math.round((checkoutDate - checkinDate) / 86400000);
-            if (diff >= 0) dayOffset = diff;
-          }
-          return {
-            date: checkinDate,
-            room: (r[2] || '').trim(),
-            start: parseVNTime(r[3]),
-            end: parseVNTime(r[4]),
-            dayOffset: dayOffset,
-            branch: (r[6] || '').trim().toUpperCase()
-          };
-        }).filter(function(r){ return r.date && r.branch && r.room && r.start && r.end; });
-        computeCleaningBuffers(availCache);
-        return availCache;
+      .then(parseAvailabilityRows)
+      .then(function(rows){
+        availFetchPromise = null;
+        return rows;
+      }, function(err){
+        availFetchPromise = null;
+        throw err;
       });
     return availFetchPromise;
   }
@@ -735,6 +753,7 @@
   var availStatus = document.getElementById('availStatus');
   var lastCheckin = null, lastCheckout = null;
   var availMode = 'hour';
+  var availabilityRequestId = 0;
 
   function todayDateOnly(){
     var n = new Date();
@@ -902,10 +921,16 @@
   setAvailMode('hour');
 
   function resetAvailability(){
+    availabilityRequestId++;
     availStatus.textContent = '';
+    roomGrid.querySelectorAll('.room-card__computed-price').forEach(function(el){ el.hidden = true; el.innerHTML = ''; });
     roomGrid.querySelectorAll('.room-card__status').forEach(function(el){ el.remove(); });
     roomGrid.querySelectorAll('.room-card__suggestion').forEach(function(el){ el.hidden = true; el.innerHTML = ''; });
   }
+
+  [availDay, availMonth, availYear, availOutDay, availOutMonth, availOutYear, availTime, availTimeOut, availDuration].forEach(function(sel){
+    sel.addEventListener('change', resetAvailability);
+  });
 
   availSearchBtn.addEventListener('click', function(){
     var reqDate = getSelectedDate(availDay, availMonth, availYear);
@@ -940,9 +965,11 @@
     }
 
     resetAvailability();
+    var requestId = availabilityRequestId;
     availStatus.textContent = 'Đang kiểm tra...';
 
     loadAvailability().then(function(rows){
+      if (requestId !== availabilityRequestId) return;
       var overnightFreeCount = 0;
       Object.keys(ROOMS).forEach(function(key){
         ROOMS[key].rooms.forEach(function(room){
@@ -1043,7 +1070,10 @@
       });
       availStatus.textContent = 'Đã cập nhật tình trạng — xem trên từng ảnh phòng bên dưới.';
     }).catch(function(err){
-      availStatus.textContent = (err && err.message === 'NO_URL')
+      if (requestId !== availabilityRequestId) return;
+      availStatus.textContent = (err && err.message === 'INVALID_BOOKING_DATE')
+        ? 'Lịch phòng có ngày chưa đầy đủ năm. Vui lòng liên hệ 007 để kiểm tra.'
+        : (err && err.message === 'NO_URL')
         ? 'Chưa kết nối dữ liệu lịch đặt phòng — sẽ sớm cập nhật.'
         : 'Không tải được dữ liệu lịch trống, vui lòng thử lại.';
     });
